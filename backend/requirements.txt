@@ -1,0 +1,18 @@
+# Python 版本要求: >= 3.10 (推荐 3.10 或 3.11)
+# 使用 Python 3.9 最低支持，但建议使用 3.10+ 以获得更好的性能和兼容性
+
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+pydantic==2.5.0
+akshare>=1.12.0
+tushare>=1.2.90
+pandas>=2.0.0
+numpy>=1.24.0
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+lxml>=4.9.0
+
+# 测试依赖
+pytest>=7.4.0
+pytest-asyncio>=0.21.0
+
