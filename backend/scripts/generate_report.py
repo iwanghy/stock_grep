@@ -26,16 +26,20 @@ from app.services.data_fetcher import DataFetcher
 
 
 def format_currency(value: float) -> str:
-    """格式化为带单位的字符串"""
+    """格式化为带单位的字符串
+
+    注意：输入值已经是亿元单位
+    """
     if value is None:
         return "-"
-    if value >= 1e12:
-        return f"{value / 1e12:.2f} 万亿"
-    if value >= 1e8:
-        return f"{value / 1e8:.2f} 亿"
-    if value >= 1e4:
-        return f"{value / 1e4:.2f} 万"
-    return f"{value:.2f}"
+    # 数据已经是亿元单位，直接格式化
+    if abs(value) >= 10000:
+        return f"{value / 10000:.2f} 万亿"
+    if abs(value) >= 1:
+        return f"{value:.2f} 亿元"
+    if abs(value) >= 0.01:
+        return f"{value * 100:.2f} 百万元"
+    return f"{value:.4f} 亿元"
 
 
 def format_percentage(value: float) -> str:
@@ -69,9 +73,13 @@ async def analyze_trend(fetcher: DataFetcher, code: str):
     current_residual = residuals[-1]
     percentile = float((residuals <= current_residual).sum() / len(residuals))
 
-    chart_lines = build_ascii_trend_chart(
-        monthly["日期"].dt.to_pydatetime(), y, predicted
-    )
+    date_index = monthly["日期"].dt.to_pydatetime()
+    if hasattr(date_index, "tolist"):
+        dates_list = date_index.tolist()
+    else:
+        dates_list = list(date_index)
+
+    chart_lines = build_ascii_trend_chart(dates_list, y, predicted)
 
     table_lines = [
         "趋势线分析（3.5年，按月均价）",
@@ -122,7 +130,9 @@ def build_ascii_trend_chart(dates, actual, trend):
     return chart
 
 
-async def generate_report(codes: List[str], output: str, chunk_size: int) -> None:
+async def generate_report(
+    codes: List[str], output: str, chunk_size: int, enable_trend: bool = False
+) -> None:
     fetcher = DataFetcher()
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     total = len(codes)
@@ -157,11 +167,17 @@ async def generate_report(codes: List[str], output: str, chunk_size: int) -> Non
 
                 # 基本信息
                 lines.append(f"名称：{basic.get('name', '未知')}")
-                lines.append(f"当前价格：{price.get('current_price', 0):.2f}")
-                lines.append(
-                    f"涨跌幅：{format_percentage(price.get('change_percent', 0))} "
-                    f"(涨跌额：{price.get('change', 0):.2f})"
-                )
+                current_price = price.get('current_price', 0)
+                if current_price == 0.0 and price.get('error'):
+                    # 价格获取失败，显示错误信息
+                    lines.append(f"当前价格：获取失败 ({price.get('error', '未知错误')})")
+                    lines.append(f"涨跌幅：- (涨跌额：-)")
+                else:
+                    lines.append(f"当前价格：{current_price:.2f}")
+                    lines.append(
+                        f"涨跌幅：{format_percentage(price.get('change_percent', 0))} "
+                        f"(涨跌额：{price.get('change', 0):.2f})"
+                    )
                 lines.append("")
 
                 # 财务指标
@@ -204,14 +220,15 @@ async def generate_report(codes: List[str], output: str, chunk_size: int) -> Non
                     lines.append("财务数据：暂无")
                     lines.append("")
 
-                trend_result = await analyze_trend(fetcher, code)
-                if trend_result:
-                    lines.extend(trend_result["table"])
-                    lines.extend(trend_result["chart"])
-                    lines.append("")
-                else:
-                    lines.append("趋势线分析：暂无可用的历史数据")
-                    lines.append("")
+                if enable_trend:
+                    trend_result = await analyze_trend(fetcher, code)
+                    if trend_result:
+                        lines.extend(trend_result["table"])
+                        lines.extend(trend_result["chart"])
+                        lines.append("")
+                    else:
+                        lines.append("趋势线分析：暂无可用的历史数据")
+                        lines.append("")
 
             except Exception as exc:
                 lines.append(f"[错误] 获取数据失败：{exc}")
@@ -249,6 +266,11 @@ def main() -> None:
         type=int,
         default=5,
         help="每批处理的股票数量（默认 5）",
+    )
+    parser.add_argument(
+        "--enable-trend",
+        action="store_true",
+        help="开启3.5年月度趋势线分析（默认关闭）",
     )
     args = parser.parse_args()
 
@@ -293,7 +315,14 @@ def main() -> None:
         parser.error("请使用 --codes 或 --codes-file 指定至少一个股票代码")
 
     chunk_size = max(1, args.chunk_size)
-    asyncio.run(generate_report(unique_codes, args.output, chunk_size))
+    asyncio.run(
+        generate_report(
+            unique_codes,
+            args.output,
+            chunk_size,
+            enable_trend=args.enable_trend,
+        )
+    )
 
 
 if __name__ == "__main__":

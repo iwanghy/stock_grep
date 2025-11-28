@@ -9,6 +9,7 @@ import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from app.utils.cache import Cache
+from app.utils.validator import FinancialDataValidator
 
 try:
     import tushare as ts  # type: ignore
@@ -18,6 +19,9 @@ except ImportError:  # pragma: no cover
 logger = logging.getLogger(__name__)
 cache = Cache()
 executor = ThreadPoolExecutor(max_workers=5)
+
+# 单位转换常量：元转亿元
+YUAN_TO_YIYUAN = 100000000
 
 _tushare_token = os.environ.get("TUSHARE_TOKEN")
 _tushare_pro = None
@@ -84,6 +88,20 @@ class DataFetcher:
                     calculator = Calculator()
                     indicators = calculator.calculate_all_indicators(financial_data['data'])
                     financial_data['indicators'] = indicators
+
+                    # 数据验证
+                    validator = FinancialDataValidator()
+                    validation_result = validator.validate_and_detect(financial_data['data'])
+                    financial_data['warnings'] = validation_result.get('warnings', [])
+                    financial_data['anomalies'] = validation_result.get('anomalies', [])
+                    financial_data['validation_score'] = validation_result.get('validation_score', 1.0)
+
+                    # 记录验证警告到日志
+                    if validation_result.get('warnings'):
+                        logger.warning(f"股票 {code} 财务数据验证警告：{validation_result['warnings']}")
+                    if validation_result.get('anomalies'):
+                        logger.warning(f"股票 {code} 财务数据异常：{validation_result['anomalies']}")
+
                     # 缓存24小时
                     cache.set(cache_key, financial_data, ttl=86400)
                     return financial_data
@@ -105,6 +123,20 @@ class DataFetcher:
                     calculator = Calculator()
                     indicators = calculator.calculate_all_indicators(financial_data['data'])
                     financial_data['indicators'] = indicators
+
+                    # 数据验证
+                    validator = FinancialDataValidator()
+                    validation_result = validator.validate_and_detect(financial_data['data'])
+                    financial_data['warnings'] = validation_result.get('warnings', [])
+                    financial_data['anomalies'] = validation_result.get('anomalies', [])
+                    financial_data['validation_score'] = validation_result.get('validation_score', 1.0)
+
+                    # 记录验证警告到日志
+                    if validation_result.get('warnings'):
+                        logger.warning(f"股票 {code} 财务数据验证警告：{validation_result['warnings']}")
+                    if validation_result.get('anomalies'):
+                        logger.warning(f"股票 {code} 财务数据异常：{validation_result['anomalies']}")
+
                     # 缓存24小时
                     cache.set(cache_key, financial_data, ttl=86400)
                     return financial_data
@@ -127,6 +159,20 @@ class DataFetcher:
                 calculator = Calculator()
                 indicators = calculator.calculate_all_indicators(financial_data['data'])
                 financial_data['indicators'] = indicators
+
+                # 数据验证
+                validator = FinancialDataValidator()
+                validation_result = validator.validate_and_detect(financial_data['data'])
+                financial_data['warnings'] = validation_result.get('warnings', [])
+                financial_data['anomalies'] = validation_result.get('anomalies', [])
+                financial_data['validation_score'] = validation_result.get('validation_score', 1.0)
+
+                # 记录验证警告到日志
+                if validation_result.get('warnings'):
+                    logger.warning(f"股票 {code} 财务数据验证警告：{validation_result['warnings']}")
+                if validation_result.get('anomalies'):
+                    logger.warning(f"股票 {code} 财务数据异常：{validation_result['anomalies']}")
+
                 # 缓存24小时
                 cache.set(cache_key, financial_data, ttl=86400)
                 return financial_data
@@ -137,7 +183,7 @@ class DataFetcher:
         return await self._get_financial_data_fallback(code, years)
 
     async def get_price_data(self, code: str) -> Dict:
-        """获取价格数据"""
+        """获取价格数据，包含多种回退策略"""
         cache_key = f"price_{code}"
         cached = cache.get(cache_key)
         if cached:
@@ -145,10 +191,9 @@ class DataFetcher:
 
         price_data = None
 
-        # 方法1: 尝试获取实时行情
+        # 方法1: 尝试获取实时行情（AkShare）
         try:
             max_retries = 3
-            stock_data = None
             for attempt in range(max_retries):
                 try:
                     realtime_df = await self._run_in_executor(ak.stock_zh_a_spot_em)
@@ -171,49 +216,62 @@ class DataFetcher:
                             "amount": float(row.get('成交额', 0)),
                             "date": datetime.now().strftime("%Y-%m-%d")
                         }
+                        logger.info(f"股票 {code} 价格数据获取成功（实时行情）")
                         break
                 except Exception as e:
+                    logger.warning(f"股票 {code} 实时行情获取失败（尝试 {attempt + 1}/{max_retries}）: {e}")
                     if attempt == max_retries - 1:
-                        # 实时行情失败，继续尝试其他方法
                         break
                     await asyncio.sleep(2)  # 等待2秒后重试
-        except Exception:
-            # 实时行情获取失败，继续尝试其他方法
-            pass
+        except Exception as e:
+            logger.warning(f"股票 {code} 实时行情获取异常: {e}")
 
-        # 方法2: 如果实时行情失败，尝试从历史数据获取最新价格
+        # 方法2: 从东方财富 push2 接口获取实时价格
+        if price_data is None:
+            try:
+                price_data = await self._get_realtime_price_from_eastmoney(code)
+                if price_data:
+                    logger.info(f"股票 {code} 价格数据获取成功（东方财富实时接口）")
+            except Exception as e:
+                logger.warning(f"股票 {code} 东方财富实时接口获取失败: {e}")
+
+        # 方法3: 如果实时行情失败，尝试从历史数据获取最新价格（使用get_price_history的回退策略）
         if price_data is None:
             try:
                 end_date = datetime.now().strftime("%Y%m%d")
-                start_date = (datetime.now() - timedelta(days=30)).strftime("%Y%m%d")
-                hist_df = await self._run_in_executor(
-                    lambda: ak.stock_zh_a_hist(
-                        symbol=code,
-                        period="daily",
-                        adjust="qfq",
-                        start_date=start_date,
-                        end_date=end_date
-                    )
-                )
+                start_date = (datetime.now() - timedelta(days=10)).strftime("%Y%m%d")
+                hist_df = await self.get_price_history(code, start_date, end_date)
                 if not hist_df.empty:
                     latest = hist_df.iloc[-1]
+                    # 尝试不同的列名
+                    close_price = latest.get('收盘', latest.get('收盘价', latest.get('close', 0)))
+                    change_val = latest.get('涨跌额', latest.get('涨跌', latest.get('change', 0)))
+                    change_pct = latest.get('涨跌幅', latest.get('涨跌幅%', latest.get('pct_chg', 0)))
+                    volume = latest.get('成交量', latest.get('volume', 0))
+                    amount = latest.get('成交额', latest.get('amount', 0))
+                    date_val = latest.get('日期', latest.get('date', datetime.now()))
+
+                    if hasattr(date_val, 'strftime'):
+                        date_str = date_val.strftime("%Y-%m-%d")
+                    else:
+                        date_str = str(date_val)
+
                     price_data = {
                         "code": code,
-                        "current_price": float(latest.get('收盘', latest.get('收盘价', 0))),
-                        "change": float(latest.get('涨跌额', latest.get('涨跌', 0))),
-                        "change_percent": float(latest.get('涨跌幅', latest.get('涨跌幅%', 0))),
-                        "volume": float(latest.get('成交量', 0)),
-                        "amount": float(latest.get('成交额', 0)),
-                        "date": latest.get('日期', datetime.now()).strftime("%Y-%m-%d") if hasattr(latest.get('日期', datetime.now()), 'strftime') else str(latest.get('日期', datetime.now()))
+                        "current_price": float(close_price) if close_price else 0.0,
+                        "change": float(change_val) if change_val else 0.0,
+                        "change_percent": float(change_pct) if change_pct else 0.0,
+                        "volume": float(volume) if volume else 0.0,
+                        "amount": float(amount) if amount else 0.0,
+                        "date": date_str
                     }
-            except Exception:
-                # 历史数据也失败，继续尝试其他方法
-                pass
+                    logger.info(f"股票 {code} 价格数据获取成功（历史数据）")
+            except Exception as e:
+                logger.warning(f"股票 {code} 历史数据获取失败: {e}")
 
-        # 方法3: 尝试其他价格API
+        # 方法4: 尝试使用分钟数据API
         if price_data is None:
             try:
-                # 尝试使用 stock_zh_a_hist_min_em 获取最新分钟数据
                 hist_min_df = await self._run_in_executor(
                     lambda: ak.stock_zh_a_hist_min_em(
                         symbol=code,
@@ -232,11 +290,13 @@ class DataFetcher:
                         "amount": float(latest.get('成交额', 0)),
                         "date": datetime.now().strftime("%Y-%m-%d")
                     }
-            except Exception:
-                pass
+                    logger.info(f"股票 {code} 价格数据获取成功（分钟数据）")
+            except Exception as e:
+                logger.warning(f"股票 {code} 分钟数据获取失败: {e}")
 
         # 如果所有方法都失败，返回占位数据
         if price_data is None:
+            logger.error(f"股票 {code} 所有价格获取方法均失败")
             price_data = {
                 "code": code,
                 "current_price": 0.0,
@@ -247,6 +307,9 @@ class DataFetcher:
                 "date": datetime.now().strftime("%Y-%m-%d"),
                 "error": "无法获取价格数据，请稍后重试"
             }
+            # 失败的数据只缓存1分钟，避免长时间缓存错误结果
+            cache.set(cache_key, price_data, ttl=60)
+            return price_data
 
         # 获取技术指标（PE、PB等）
         try:
@@ -255,10 +318,133 @@ class DataFetcher:
         except Exception:
             pass
 
-        # 缓存5分钟
+        # 成功获取的数据缓存5分钟
         cache.set(cache_key, price_data, ttl=300)
 
         return price_data
+
+    async def _get_price_from_eastmoney(self, code: str) -> Optional[Dict]:
+        """从东方财富API直接获取最新价格"""
+        try:
+            market_prefix = "1." if code.startswith(("6", "9")) else "0."
+            secid = f"{market_prefix}{code}"
+
+            def _request():
+                # 获取最近几天的数据
+                end_date = datetime.now().strftime("%Y%m%d")
+                start_date = (datetime.now() - timedelta(days=5)).strftime("%Y%m%d")
+
+                url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+                params = {
+                    "secid": secid,
+                    "klt": 101,  # 日K线
+                    "fqt": 1,    # 前复权
+                    "beg": start_date,
+                    "end": end_date,
+                    "fields1": "f1,f2,f3,f4,f5,f6",
+                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+                }
+                headers = {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/120.0 Safari/537.36"
+                    )
+                }
+                resp = requests.get(url, params=params, headers=headers, timeout=10)
+                resp.raise_for_status()
+                data = resp.json().get("data", {})
+                klines = data.get("klines", [])
+
+                if not klines:
+                    return None
+
+                # 获取最新一条数据
+                latest_line = klines[-1]
+                parts = latest_line.split(",")
+                if len(parts) < 6:
+                    return None
+
+                # 解析数据：日期,开盘,收盘,最高,最低,成交量,成交额,振幅,涨跌幅,涨跌额,换手率
+                date_str = parts[0]
+                close_price = float(parts[2]) if len(parts) > 2 else 0.0
+                volume = float(parts[5]) if len(parts) > 5 else 0.0
+                amount = float(parts[6]) if len(parts) > 6 else 0.0
+                change_pct = float(parts[8]) if len(parts) > 8 else 0.0
+                change_val = float(parts[9]) if len(parts) > 9 else 0.0
+
+                return {
+                    "code": code,
+                    "current_price": close_price,
+                    "change": change_val,
+                    "change_percent": change_pct,
+                    "volume": volume,
+                    "amount": amount,
+                    "date": date_str[:10] if len(date_str) >= 10 else datetime.now().strftime("%Y-%m-%d")
+                }
+
+            return await self._run_in_executor(_request)
+        except Exception as e:
+            logger.warning(f"从东方财富API获取股票 {code} 价格失败: {e}")
+            return None
+
+    async def _get_realtime_price_from_eastmoney(self, code: str) -> Optional[Dict]:
+        """调用东方财富 push2 实时行情接口，提升当前价成功率"""
+        market_prefix = "1" if code.startswith(("6", "9")) else "0"
+        secid = f"{market_prefix}.{code}"
+
+        def _request():
+            url = "https://push2.eastmoney.com/api/qt/stock/get"
+            params = {
+                "fltt": "2",
+                "invt": "2",
+                "secid": secid,
+                # 关键字段：f43=最新价*100, f47=涨跌额*100, f48=涨跌幅*100, f50=成交量(手), f51=成交额
+                "fields": "f43,f44,f45,f46,f47,f48,f50,f51,f60,an,f57,f58",
+            }
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0 Safari/537.36"
+                ),
+                "Referer": "https://quote.eastmoney.com/",
+            }
+            resp = requests.get(url, params=params, headers=headers, timeout=10)
+            resp.raise_for_status()
+            return resp.json()
+
+        try:
+            response = await self._run_in_executor(_request)
+            data = (response or {}).get("data")
+            if not data:
+                return None
+
+            latest_price = float(data.get("f43") or 0.0)
+            prev_close = float(data.get("f60") or 0.0)
+            if not latest_price and prev_close:
+                latest_price = prev_close
+
+            change_val = latest_price - prev_close if prev_close else 0.0
+            change_percent = (
+                (change_val / prev_close) * 100 if prev_close else 0.0
+            )
+            volume = float(data.get("f50", 0.0)) * 10000  # 万手 -> 股
+            amount = float(data.get("f51", 0.0)) * 10000  # 亿元 -> 元
+
+            return {
+                "code": code,
+                "current_price": latest_price,
+                "change": change_val,
+                "change_percent": change_percent,
+                "volume": volume,
+                "amount": amount,
+                "date": datetime.now().strftime("%Y-%m-%d"),
+                "source": "eastmoney_rt",
+            }
+        except Exception as exc:
+            logger.warning(f"东方财富实时行情接口请求失败：股票 {code}，原因：{exc}")
+            return None
 
     async def search_stocks(self, keyword: str) -> List[Dict]:
         """搜索股票"""
@@ -548,21 +734,24 @@ class DataFetcher:
         return await self._run_in_executor(_request)
 
     def _process_financial_data(self, df: pd.DataFrame, code: str) -> Dict:
-        """处理财务数据"""
+        """处理财务数据
+
+        注意：所有财务数据统一转换为亿元单位
+        """
         # 这里需要根据akshare返回的实际字段进行调整
-        # 转换为标准格式
+        # 转换为标准格式，并统一转换为亿元
         financial_list = []
 
         for _, row in df.iterrows():
             financial_list.append({
                 "year": str(row.get('日期', row.get('报告期', '')))[:4] if '日期' in row or '报告期' in row else '',
-                "revenue": float(row.get('营业收入', 0)) if '营业收入' in row else 0,
-                "net_profit": float(row.get('净利润', 0)) if '净利润' in row else 0,
-                "total_assets": float(row.get('总资产', 0)) if '总资产' in row else 0,
-                "total_liabilities": float(row.get('负债合计', 0)) if '负债合计' in row else 0,
-                "shareholders_equity": float(row.get('股东权益合计', 0)) if '股东权益合计' in row else 0,
-                "operating_cash_flow": float(row.get('经营活动产生的现金流量净额', 0)) if '经营活动产生的现金流量净额' in row else 0,
-                "capital_expenditure": float(row.get('购建固定资产、无形资产和其他长期资产支付的现金', 0)) if '购建固定资产、无形资产和其他长期资产支付的现金' in row else 0,
+                "revenue": (float(row.get('营业收入', 0)) if '营业收入' in row else 0) / YUAN_TO_YIYUAN,
+                "net_profit": (float(row.get('净利润', 0)) if '净利润' in row else 0) / YUAN_TO_YIYUAN,
+                "total_assets": (float(row.get('总资产', 0)) if '总资产' in row else 0) / YUAN_TO_YIYUAN,
+                "total_liabilities": (float(row.get('负债合计', 0)) if '负债合计' in row else 0) / YUAN_TO_YIYUAN,
+                "shareholders_equity": (float(row.get('股东权益合计', 0)) if '股东权益合计' in row else 0) / YUAN_TO_YIYUAN,
+                "operating_cash_flow": (float(row.get('经营活动产生的现金流量净额', 0)) if '经营活动产生的现金流量净额' in row else 0) / YUAN_TO_YIYUAN,
+                "capital_expenditure": (float(row.get('购建固定资产、无形资产和其他长期资产支付的现金', 0)) if '购建固定资产、无形资产和其他长期资产支付的现金' in row else 0) / YUAN_TO_YIYUAN,
             })
 
         return {
@@ -571,22 +760,29 @@ class DataFetcher:
         }
 
     def _process_financial_abstract_data(self, df: pd.DataFrame, code: str, years: int) -> Dict:
-        """处理 stock_financial_abstract 返回的转置格式数据"""
+        """处理 stock_financial_abstract 返回的转置格式数据
+
+        注意：所有财务数据统一转换为亿元单位
+        """
         # stock_financial_abstract 返回格式：指标在行，日期在列
         # 列名格式：['选项', '指标', '20250930', '20250630', ...]
         financial_list = []
 
         # 找到需要的指标行（根据实际API返回的指标名称）
         # 注意：匹配顺序很重要，更具体的名称应该放在前面
+        # 注意：某些指标名称可能包含"元"字，但数据单位仍然是元，需要转换
         indicator_map = {
-            '营业收入元': 'revenue',  # 第1行
-            '营业收入': 'revenue',    # 第51行
-            '归母净利润': 'net_profit',  # 第0行、第50行
-            '净利润': 'net_profit',   # 第52行
+            '营业总收入': 'revenue',  # 第1行、第51行 - 实际API返回的字段名
+            '营业收入元': 'revenue',  # 备用匹配
+            '营业收入': 'revenue',    # 备用匹配（但要注意避免匹配到"每股营业收入"）
+            '归母净利润': 'net_profit',  # 第0行
+            '净利润': 'net_profit',   # 第3行
             '股东权益合计(总资产)': 'shareholders_equity',  # 第5行
+            '股东权益合计(净资产)': 'shareholders_equity',  # 第5行 - 实际字段名
             '股东权益合计': 'shareholders_equity',
-            # 现金流：注意实际字段名是"经营现金流净额"（不是"经营活动现金流净额"）
-            '经营现金流净额': 'operating_cash_flow',  # 第7行 - 这是实际字段名
+            # 现金流：注意实际字段名是"经营现金流量净额"
+            '经营现金流量净额': 'operating_cash_flow',  # 第7行 - 实际字段名
+            '经营现金流净额': 'operating_cash_flow',  # 备用匹配
             '经营活动现金流净额': 'operating_cash_flow',  # 备用匹配
             '经营活动现金流': 'operating_cash_flow',
             '经营活动产生的现金流量净额': 'operating_cash_flow',
@@ -610,12 +806,22 @@ class DataFetcher:
             # 遍历所有指标行
             for _, row in df.iterrows():
                 indicator_name = str(row.get('指标', '')).strip()
-                # 检查是否匹配指标映射（支持部分匹配）
+                # 检查是否匹配指标映射
+                # 注意：优先使用精确匹配，避免误匹配（如"每股营业收入"不应匹配"营业收入"）
                 matched_field = None
                 # 优先匹配更具体的名称（更长的键优先）
                 sorted_keys = sorted(indicator_map.keys(), key=len, reverse=True)
                 for key in sorted_keys:
-                    if key in indicator_name:
+                    # 精确匹配优先
+                    if indicator_name == key:
+                        matched_field = indicator_map[key]
+                        break
+                    # 如果精确匹配失败，对于"营业收入"等字段，使用开头匹配，但要排除"每股"等前缀
+                    if key == '营业收入' and indicator_name.startswith(key) and not indicator_name.startswith('每股'):
+                        matched_field = indicator_map[key]
+                        break
+                    # 对于其他字段，如果指标名称以key开头，也尝试匹配
+                    if indicator_name.startswith(key) and key != '营业收入':
                         matched_field = indicator_map[key]
                         break
 
@@ -627,13 +833,13 @@ class DataFetcher:
 
                 if matched_field:
                     value = row.get(date_col, 0)
-                    # 转换为数值
+                    # 转换为数值并统一转换为亿元
                     try:
                         if pd.notna(value) and value != '':
                             # 处理可能的字符串格式（如 "1,234.56"）
                             if isinstance(value, str):
                                 value = value.replace(',', '').replace('，', '')
-                            num_value = float(value)
+                            num_value = float(value) / YUAN_TO_YIYUAN  # 转换为亿元
                             # 如果字段已存在，取较大值（避免被覆盖）
                             if matched_field in record:
                                 record[matched_field] = max(record[matched_field], num_value)
@@ -660,6 +866,7 @@ class DataFetcher:
                         pass
 
             # 如果有资产负债率和股东权益，计算总资产和总负债
+            # 注意：此时 shareholders_equity 已经是亿元单位，计算结果也是亿元
             if debt_ratio is not None and debt_ratio > 0 and 'shareholders_equity' in record:
                 shareholders_equity = record['shareholders_equity']
                 if shareholders_equity > 0:

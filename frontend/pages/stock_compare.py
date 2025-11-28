@@ -94,7 +94,7 @@ def show():
                 "PE": price_data.get("pe", 0) if price_data.get("pe") else None,
                 "PB": price_data.get("pb", 0) if price_data.get("pb") else None,
                 "ROE(%)": round(roe, 2),
-                "自由现金流(亿元)": round(fcf / 100000000, 2),
+                "自由现金流(亿元)": round(fcf, 2),  # 已经是亿元单位
                 "资产负债率(%)": round(debt_ratio, 2),
                 "净利润增长率(%)": round(avg_growth, 2)
             })

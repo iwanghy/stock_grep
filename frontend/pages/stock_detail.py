@@ -74,6 +74,8 @@ def show():
             if price_data.get("ps"):
                 tech_cols[2].metric("PS (市销率)", f"{price_data['ps']:.2f}")
             if price_data.get("market_cap"):
+                # 注意：market_cap 可能仍然是元单位，需要转换
+                # 如果后端统一为亿元，则不需要转换
                 market_cap = price_data['market_cap'] / 100000000  # 转换为亿元
                 tech_cols[3].metric("总市值", f"{market_cap:.2f}亿元")
 
@@ -84,6 +86,30 @@ def show():
         if not financial_data:
             st.warning("暂无财务数据")
             return
+
+        # 显示数据质量警告
+        warnings = financials.get("warnings", [])
+        anomalies = financials.get("anomalies", [])
+        validation_score = financials.get("validation_score", 1.0)
+
+        if warnings or anomalies:
+            st.markdown("### ⚠️ 数据质量提示")
+            if validation_score < 0.8:
+                st.error(f"数据质量评分：{validation_score:.2%}（较低）")
+            elif validation_score < 0.95:
+                st.warning(f"数据质量评分：{validation_score:.2%}（一般）")
+            else:
+                st.info(f"数据质量评分：{validation_score:.2%}（良好）")
+
+            if warnings:
+                with st.expander("查看数据验证警告", expanded=False):
+                    for warning in warnings:
+                        st.warning(warning)
+
+            if anomalies:
+                with st.expander("查看数据异常", expanded=False):
+                    for anomaly in anomalies:
+                        st.warning(f"{anomaly.get('message', '')} (类型: {anomaly.get('type', 'unknown')})")
 
         # 转换为 DataFrame
         df = pd.DataFrame(financial_data)
@@ -105,14 +131,14 @@ def show():
         fig_profit = go.Figure()
         fig_profit.add_trace(go.Scatter(
             x=df["year"],
-            y=df["revenue"] / 100000000,  # 转换为亿元
+            y=df["revenue"],  # 已经是亿元单位
             name="营业收入",
             mode="lines+markers",
             line=dict(color="#1890ff", width=2)
         ))
         fig_profit.add_trace(go.Scatter(
             x=df["year"],
-            y=df["net_profit"] / 100000000,  # 转换为亿元
+            y=df["net_profit"],  # 已经是亿元单位
             name="净利润",
             mode="lines+markers",
             line=dict(color="#52c41a", width=2)
@@ -151,7 +177,7 @@ def show():
             colors = ["#52c41a" if x >= 0 else "#ff4d4f" for x in indicator_df["fcf"]]
             fig_fcf.add_trace(go.Bar(
                 x=indicator_df["year"],
-                y=indicator_df["fcf"] / 100000000,  # 转换为亿元
+                y=indicator_df["fcf"],  # 已经是亿元单位
                 name="自由现金流",
                 marker_color=colors
             ))
@@ -206,12 +232,13 @@ def show():
         # 财务指标详细表格
         st.markdown("### 📋 财务指标明细")
         display_df = indicator_df.copy()
+        # 重命名列以显示单位（数据已经是亿元单位）
         if "revenue" in display_df.columns:
-            display_df["营业收入(亿元)"] = display_df["revenue"] / 100000000
+            display_df["营业收入(亿元)"] = display_df["revenue"]
         if "net_profit" in display_df.columns:
-            display_df["净利润(亿元)"] = display_df["net_profit"] / 100000000
+            display_df["净利润(亿元)"] = display_df["net_profit"]
         if "fcf" in display_df.columns:
-            display_df["自由现金流(亿元)"] = display_df["fcf"] / 100000000
+            display_df["自由现金流(亿元)"] = display_df["fcf"]
 
         # 选择要显示的列
         columns_to_show = ["year"]

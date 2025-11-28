@@ -12,15 +12,18 @@ class StockInfo(BaseModel):
 
 
 class FinancialData(BaseModel):
-    """财务数据"""
+    """财务数据
+
+    注意：所有金额字段的单位均为亿元
+    """
     year: str
-    revenue: float  # 营业收入
-    net_profit: float  # 净利润
-    total_assets: float  # 总资产
-    total_liabilities: float  # 总负债
-    shareholders_equity: float  # 股东权益
-    operating_cash_flow: float  # 经营现金流
-    capital_expenditure: float  # 资本支出
+    revenue: float  # 营业收入（亿元）
+    net_profit: float  # 净利润（亿元）
+    total_assets: float  # 总资产（亿元）
+    total_liabilities: float  # 总负债（亿元）
+    shareholders_equity: float  # 股东权益（亿元）
+    operating_cash_flow: float  # 经营现金流（亿元）
+    capital_expenditure: float  # 资本支出（亿元）
 
 
 class PriceData(BaseModel):
